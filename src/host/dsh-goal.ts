@@ -9,7 +9,7 @@
 // it never calls DSH's external host tools directly. Without this bridge,
 // agy would report "Goal achieved" and exit, but DSH would consider the goal
 // still active and drive Round 2, Round 3... in an infinite loop.
-import type { Message, StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message, StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as dshLlm from '@deepseek-ai/dsh-llm'
 import { toolCallIdOf } from '../provider/continuation.ts'
 import { isSyntheticHarnessMessage, isToolResultMessage, textOf } from '../provider/prompt-text.ts'
@@ -25,6 +25,19 @@ export interface GoalContext {
   round?: number
   maxRounds?: number
   objective?: string
+}
+
+const GOAL_DONE_PREFIX = 'DSH_GOAL_DONE:'
+
+export const goalCompletionInstruction =
+  'This is a DSH Goal round. Resume from verified work; do not just report progress if you can still act. ' +
+  'If anything remains, state the next unfinished check without a completion marker. ' +
+  'Only after the entire objective is verified, give the final summary and append a last plain-text line ' +
+  'starting with DSH_GOAL_DONE: followed by concrete verification evidence. Do not quote or demonstrate this marker.'
+
+export function hasGoalCompletionEvidence(text: string): boolean {
+  const last = text.trimEnd().split(/\r?\n/).at(-1) ?? ''
+  return last.startsWith(GOAL_DONE_PREFIX + ' ') && last.slice(GOAL_DONE_PREFIX.length).trim().length > 0
 }
 
 function parseGoalRoundText(text: string): { goalId?: string; revision?: number; round?: number; maxRounds?: number; objective?: string } | null {
@@ -80,6 +93,7 @@ export function detectGoalContext(messages: readonly Message[]): GoalContext | n
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m) continue
+    if (m.role !== 'user' || isToolResultMessage(m)) continue
     const src = (m as unknown as { source?: { kind?: string; goalId?: unknown; revision?: unknown; round?: unknown } }).source
     if (src && typeof src === 'object' && src.kind === 'goal') {
       isGoal = true
@@ -88,7 +102,7 @@ export function detectGoalContext(messages: readonly Message[]): GoalContext | n
       if (round === undefined && typeof src.round === 'number') round = src.round
     }
     const text = textOf(m)
-    if (text.includes('<goal_round>')) {
+    if ((src?.kind === 'goal' || src === undefined) && text.trimStart().startsWith('<goal_round>')) {
       isGoal = true
       const parsed = parseGoalRoundText(text)
       if (parsed) {
@@ -99,8 +113,8 @@ export function detectGoalContext(messages: readonly Message[]): GoalContext | n
         if (!objective && parsed.objective) objective = parsed.objective
       }
     }
-    // A new human instruction ends the current turn's goal span.
-    if (isGenuineHumanMessage(m)) break
+    // Do not fill missing fields from older automatic rounds.
+    if (isGoal || isGenuineHumanMessage(m)) break
   }
 
   if (isGoal) {
@@ -141,7 +155,8 @@ export function resolveGoalContext(
   if (live === null) return null
   if (live === undefined) return round
   if (round === null) return null
-  return { goalId: live.goalId, revision: live.revision }
+  if (round.goalId && round.goalId !== live.goalId) return null
+  return { ...round, goalId: live.goalId, revision: live.revision }
 }
 
 /** Find the newest non-harness-metadata message in the trailing span. */
@@ -231,7 +246,7 @@ export function isGoalToolContinuation(messages: readonly Message[]): boolean {
     }
     // A genuine user message with no marker ends the scan: the completion hop
     // is over — whatever the user said must be driven normally.
-    if (isGenuineHumanMessage(m)) {
+    if (src?.kind === 'goal' || isGenuineHumanMessage(m)) {
       return false
     }
   }
@@ -239,6 +254,33 @@ export function isGoalToolContinuation(messages: readonly Message[]): boolean {
 }
 
 export type PlanToolContinuation = 'none' | 'dismissed' | 'continue'
+
+export function resolveGoalRouting(
+  options: Pick<GenerateOptions, 'messages' | 'tools'>,
+  live: LiveGoalRef | null | undefined,
+  isCodeMode: boolean,
+  isAux: boolean,
+  disarm: (ref: LiveGoalRef) => boolean,
+): { goalContext: GoalContext | null; supportsGoalUpdate: boolean | 'run_code'; finish?: StreamChunk } {
+  const goalContext = isAux ? null : resolveGoalContext(options.messages, live)
+  // Code Mode exposes the gateway instead of native tool schemas. The host
+  // still checks which tools that gateway may call in the current step.
+  const supportsGoalUpdate = options.tools?.some(t => t.name === 'update_goal') === true
+    ? true : isCodeMode ? 'run_code' as const : false
+  const route = { goalContext, supportsGoalUpdate }
+  const toolHop = !isAux && isGoalToolContinuation(options.messages)
+  if (toolHop && (!live || !goalContext?.goalId)) {
+    return { ...route, finish: { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  if (!live || !goalContext?.goalId || (!toolHop && supportsGoalUpdate)) return route
+
+  const stopped = disarm(live)
+  const code = toolHop ? 'AGY_GOAL_COMPLETION_REJECTED' : 'AGY_GOAL_TOOL_UNAVAILABLE'
+  const reason = toolHop ? 'DSH did not accept the Goal completion request.' : 'DSH did not expose a Goal completion tool.'
+  const message = reason + (stopped ? ' Auto-continuation stopped.' : ' Pause the goal if it keeps running.') +
+    ' Check the tool settings and resume, or use /agy goal complete only after verifying the objective.'
+  return { ...route, finish: { type: 'finish', reason: { kind: 'error', failure: { code, message } } } }
+}
 
 /**
  * Classify whether the trailing span is a tool result from a bridge-emitted
@@ -275,9 +317,10 @@ function nextBridgeCallId(prefix: string): ToolCallId {
 /**
  * Build the synthetic `update_goal` tool-call chunk that marks the goal complete on DSH.
  */
-export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockIdx: number): StreamChunk[] {
+export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockIdx: number, useCode = false): StreamChunk[] {
   const goalId = goalContext.goalId || 'active-goal'
   const revision = goalContext.revision ?? 1
+  const args = JSON.stringify({ goal_id: goalId, revision, action: 'complete' })
   return [
     { type: 'block-start', index: blockIdx, blockType: 'tool-call' },
     {
@@ -286,12 +329,11 @@ export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockId
       block: {
         type: 'tool-call',
         id: nextBridgeCallId(`agytc-bridge-goal-${goalId}-${revision}`),
-        name: 'update_goal',
-        arguments: JSON.stringify({
-          goal_id: goalId,
-          revision,
-          action: 'complete',
-        }),
+        name: useCode ? 'run_code' : 'update_goal',
+        arguments: useCode ? JSON.stringify({
+          description: 'Record verified Goal completion',
+          code: 'return await tools.update_goal(' + args + ')',
+        }) : args,
       },
     },
   ]

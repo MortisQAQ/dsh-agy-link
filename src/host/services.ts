@@ -39,7 +39,7 @@ import { ACP_REPORT_RECORD_TYPE, createSessionRecords } from './session-records.
 import {
   Semaphore,
   createBtwServiceForHost,
-  createForcedPlanGuard,
+  createForcedPlanGuard, disarmSessionGoal,
   findSessionLogFile,
   readSessionImage,
   resolveSessionGoal,
@@ -461,6 +461,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     onEffortUnsupported: (model) => effortStore.remember(model),
     sessionCwd: (sessionId) => sessionWorkspace(sessionId),
     sessionGoal: (sessionId) => resolveSessionGoal(ctx, sessionId),
+    disarmGoal: (sessionId, ref) => disarmSessionGoal(ctx, sessionId, ref),
     sessionPlanMode: (sessionId) => resolveSessionPlanMode(ctx, sessionId),
     consumeForcedPlanMode: forcedPlan.consume,
     sessionPendingModel: (sessionId) => resolveSessionPendingModel(ctx, sessionId),

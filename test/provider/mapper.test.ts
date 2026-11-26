@@ -684,7 +684,7 @@ test('EventMapper emits update_goal tool-call when in goal continuation round', 
   const chunks = mapAll(m, [
     { kind: 'init', conversationId: 'c1', raw: {} },
     { kind: 'step', stepKey: '1', stepKind: 'text', text: 'All tasks completed successfully!' },
-    { kind: 'result', conversationId: 'c1', ok: true, response: 'All tasks completed successfully!', usage: {} },
+    { kind: 'result', conversationId: 'c1', ok: true, response: 'All tasks completed successfully!\nDSH_GOAL_DONE: tests exited 0', usage: {} },
   ])
 
   const tc = chunks.find((c) => c.type === 'block-end' && (c as { block?: { type: string; name: string } }).block?.name === 'update_goal') as any
@@ -698,7 +698,7 @@ test('EventMapper emits update_goal tool-call when in goal continuation round', 
   assert.equal(fin.reason.kind, 'tool-calls')
 })
 
-test('EventMapper emits update_goal tool-call even when result envelope ok: false has non-empty response', () => {
+test('EventMapper does not close the goal on an error even with a completion signal', () => {
   const m = new EventMapper({
     runId: 'r_goal_err',
     cutOnTool: true,
@@ -717,21 +717,16 @@ test('EventMapper emits update_goal tool-call even when result envelope ok: fals
       kind: 'result',
       conversationId: 'c1',
       ok: false,
-      response: 'Work is finished!',
+      response: 'Work is finished!\nDSH_GOAL_DONE: tests exited 0',
       error: 'API error: EOF',
       usage: {},
     },
   ])
 
   const tc = chunks.find((c) => c.type === 'block-end' && (c as { block?: { type: string; name: string } }).block?.name === 'update_goal') as any
-  assert.ok(tc, 'Should emit update_goal tool-call despite ok: false')
-  const args = JSON.parse(tc.block.arguments)
-  assert.equal(args.goal_id, 'goal-failover')
-  assert.equal(args.revision, 1)
-  assert.equal(args.action, 'complete')
-
+  assert.equal(tc, undefined)
   const fin = chunks.find((c) => c.type === 'finish') as any
-  assert.equal(fin.reason.kind, 'tool-calls')
+  assert.equal(fin.reason.kind, 'stop')
 })
 
 test('EventMapper emits exit_plan_mode tool-call when in plan mode', () => {

@@ -17,7 +17,7 @@
 import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { isAgyQuotaBannerLine, isNonConsumableResultError, type AgyEvent, type RawUsage } from '../../common/types.ts'
 import { type CompactionNotice, renderCompactionMarker } from '../../common/compaction.ts'
-import { type GoalContext, buildGoalCompleteToolCallBlock, buildPlanExitToolCallBlock } from '../../host/dsh-goal.ts'
+import { type GoalContext, buildGoalCompleteToolCallBlock, buildPlanExitToolCallBlock, hasGoalCompletionEvidence } from '../../host/dsh-goal.ts'
 import { unwrapMcpTool } from '../../host/mirror-tool.ts'
 import { composeThinkingText } from './thoughts.ts'
 import {
@@ -92,7 +92,7 @@ export interface EventMapperOptions {
   /** Active DSH goal context for the current turn, if running under <goal_round>. */
   goalContext?: GoalContext | null
   /** Whether the host provides the `update_goal` tool to mark the goal completed. */
-  supportsGoalUpdate?: boolean
+  supportsGoalUpdate?: boolean | 'run_code'
   /** Whether the host provides the `exit_plan_mode` tool for DSH plan mode. */
   supportsPlanExit?: boolean
   /** Compaction notice to emit at the beginning of the turn if history was compacted. */
@@ -508,11 +508,12 @@ export class EventMapper {
       yield { type: 'usage', usage: usageFromRaw(resultUsage) }
     }
 
-    // If running in a DSH goal continuation round and DSH provided the update_goal tool:
-    // Emit a synthetic update_goal call to mark the goal complete and prevent infinite loop continuation rounds.
-    // Require a resolved goalId so we never emit a guaranteed-failing CAS call against a dummy id.
-    if (this.opts.supportsGoalUpdate && this.opts.goalContext?.goalId) {
-      for (const ch of buildGoalCompleteToolCallBlock(this.opts.goalContext, this.blockIdx)) yield ch
+    // Finishing an ACP/CLI turn is not evidence that the goal is done.
+    const stopReason = (ev.raw as { stopReason?: unknown } | undefined)?.stopReason
+    if (ev.ok && !ev.error && (stopReason === undefined || stopReason === 'end_turn') && !this.opts.supportsPlanExit &&
+      this.opts.supportsGoalUpdate && this.opts.goalContext?.goalId &&
+      hasGoalCompletionEvidence(ev.response || this.totalTextOutput)) {
+      for (const ch of buildGoalCompleteToolCallBlock(this.opts.goalContext, this.blockIdx, this.opts.supportsGoalUpdate === 'run_code')) yield ch
       this.blockIdx++
       yield {
         type: 'finish',

@@ -68,6 +68,36 @@ export function findSessionLogFile(dshHomeDir: string, sessionId: string): strin
   return undefined
 }
 
+export function disarmSessionGoal(ctx: Context, sessionId: string, ref: { goalId: string; revision: number }): boolean {
+  try {
+    type GoalAgent = { session: { snapshotEvents(): readonly { seq: number; type: string; data?: { source?: { kind?: string; goalId?: string; revision?: number; round?: number } } }[] } }
+    const agents = ctx.get('agents') as {
+      get(id: string): GoalAgent | undefined
+      currentInitiator?(): unknown
+      turnBoundaryOf?(session: GoalAgent['session']): { openTurnStartSeq: number | null }
+    } | undefined
+    const goals = ctx.get('goals') as {
+      get(agent: unknown): { id: string; revision: number; phase: string; activation?: string; roundsStarted: number } | undefined
+      disarm?(agent: unknown): void
+    } | undefined
+    const agent = agents?.get(sessionId)
+    if (!agent || agents?.currentInitiator?.() !== agent || !goals?.disarm) return false
+    const current = goals.get(agent)
+    if (!current || current.phase !== 'active' || current.activation !== 'armed' ||
+      current.id !== ref.goalId || current.revision !== ref.revision) return false
+    const boundary = agents.turnBoundaryOf?.(agent.session)?.openTurnStartSeq
+    if (boundary == null || !agent.session.snapshotEvents().some(ev => {
+      const source = ev.data?.source
+      return ev.seq > boundary && ev.type === 'user/message' && source?.kind === 'goal' &&
+        source.goalId === current.id && source.revision === current.revision && source.round === current.roundsStarted
+    })) return false
+    goals.disarm(agent)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function resolveSessionGoal(
   ctx: Context,
   sessionId: string,

@@ -456,15 +456,16 @@ test('resolveGoalContext never completes when the live goal service reports no a
   assert.equal(resolveGoalContext(messages, null), null)
 })
 
-test('resolveGoalContext prefers the live goal id/revision over stale history', () => {
+test('resolveGoalContext rejects a different goal and uses the live revision for the same goal', () => {
   const messages: Message[] = [
     goalRoundMessage(STALE_GOAL_ID, 2),
     harnessReminder('Time sampled while preparing turn 5, step 1'),
   ]
 
-  const ctx = resolveGoalContext(messages, { goalId: 'goal-live', revision: 7 })
+  assert.equal(resolveGoalContext(messages, { goalId: 'goal-live', revision: 7 }), null)
+  const ctx = resolveGoalContext(messages, { goalId: STALE_GOAL_ID, revision: 7 })
   assert.ok(ctx)
-  assert.equal(ctx.goalId, 'goal-live')
+  assert.equal(ctx.goalId, STALE_GOAL_ID)
   assert.equal(ctx.revision, 7)
 })
 

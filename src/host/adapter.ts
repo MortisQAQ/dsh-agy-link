@@ -32,7 +32,7 @@ import { ActiveRunTracker, type LiveSessionAccount } from './active-runs.ts'
 import type { RunRecording } from './recording.ts'
 import { defaultEffortFor, findEntry, resolveModelSlug } from './models.ts'
 import { detectSystemProxy } from './wincred.ts'
-import { classifyPlanToolContinuation, isGoalToolContinuation, isPlanMode, resolveGoalContext } from './dsh-goal.ts'
+import { classifyPlanToolContinuation, goalCompletionInstruction, isPlanMode, resolveGoalRouting } from './dsh-goal.ts'
 
 import type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
@@ -240,22 +240,13 @@ export class AgyAdapter extends LlmAdapter {
     const policy = purposePolicy(ctx)
     const translateSession = ctx.translateSession
     const isTranslateSession = translateSession !== null
-    // DSH synthetic lifecycle continuations: short-circuit on goal completion
-    // or dismissed plan review; approved/keep-planning must run agy next.
-    if (isGoalToolContinuation(options.messages) || classifyPlanToolContinuation(options.messages) === 'dismissed') {
-      yield { type: 'finish', reason: { kind: 'stop' } }
+    const liveGoal = !isAux && sessionKey !== '' ? this.deps.sessionGoal?.(sessionKey) : undefined
+    const goal = resolveGoalRouting(options, liveGoal, isCodeMode, isAux, ref => this.deps.disarmGoal?.(sessionKey, ref) === true)
+    const { goalContext, supportsGoalUpdate } = goal
+    if (goal.finish || classifyPlanToolContinuation(options.messages) === 'dismissed') {
+      yield goal.finish ?? { type: 'finish', reason: { kind: 'stop' } }
       return
     }
-
-    // Goal completion is synthesized only for an active, armed goal round.
-    // The live goal view is authoritative; history detection is a fallback for
-    // hosts without it. Do not resurrect a completed goal from old history:
-    // that re-emitted `update_goal` with the same deterministic call id on every
-    // later turn and ended in `400 Duplicate 'call_id'` on HTTP providers
-    // (2026-11-07 incident).
-    const liveGoal = sessionKey !== '' && this.deps.sessionGoal ? this.deps.sessionGoal(sessionKey) : undefined
-    const goalContext = resolveGoalContext(options.messages, liveGoal)
-    const supportsGoalUpdate = Boolean(options.tools?.some((t) => t.name === 'update_goal'))
     const livePlanMode = sessionKey !== '' && this.deps.sessionPlanMode ? this.deps.sessionPlanMode(sessionKey) : undefined
     const supportsPlanExit = Boolean(options.tools?.some((t) => t.name === 'exit_plan_mode'))
       && isPlanMode(options.messages, options.system, livePlanMode)
@@ -398,6 +389,9 @@ export class AgyAdapter extends LlmAdapter {
       },
     })
     let prompt = plan.prompt
+    if (goalContext?.goalId && supportsGoalUpdate && !supportsPlanExit && !forcedPlan) {
+      prompt = goalCompletionInstruction + '\n\n' + prompt
+    }
     let binding = plan.binding
     const bindingKey = plan.bindingKey
     const persistBinding = plan.persistBinding

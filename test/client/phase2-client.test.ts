@@ -12,7 +12,7 @@ import type { Route } from '../../src/transport/http/respond.ts'
 import { TranslationService } from '../../src/features/translation/service.ts'
 import { ImageService } from '../../src/features/image/service.ts'
 import { SubagentTracker } from '../../src/features/subagent/tracker.ts'
-import { Semaphore, findSessionLogFile, readSessionImage, resolveSessionGoal, resolveSessionPlanMode, runTranslationStream } from '../../src/host/service-helpers.ts'
+import { Semaphore, disarmSessionGoal, findSessionLogFile, readSessionImage, resolveSessionGoal, resolveSessionPlanMode, runTranslationStream } from '../../src/host/service-helpers.ts'
 import { defaultConfig } from '../../src/common/types.ts'
 import { R } from '../../src/client/react.ts'
 import { agyIcon, brandIcon, uiIcon } from '../../src/client/icons.ts'
@@ -585,6 +585,26 @@ test('ImageService verifies cached path exists before returning cache hit', asyn
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('disarmSessionGoal only stops the exact armed goal owned by the caller', () => {
+  const source = { kind: 'goal', goalId: 'g1', revision: 3, round: 2 }
+  const agent = { id: 's1', session: { snapshotEvents: () => [{ seq: 11, type: 'user/message', data: { source } }] } }
+  const goal = { id: 'g1', revision: 3, phase: 'active', activation: 'armed', roundsStarted: 2 }
+  let initiator: unknown = {}
+  const ctx = { get: (key: string) => key === 'agents'
+    ? { get: (id: string) => id === agent.id ? agent : undefined, currentInitiator: () => initiator, turnBoundaryOf: () => ({ openTurnStartSeq: 10 }) }
+    : { get: () => goal, disarm: (owner: unknown) => { assert.equal(owner, agent); goal.activation = 'disarmed' } } } as never
+  const ref = { goalId: 'g1', revision: 3 }
+  assert.equal(disarmSessionGoal(ctx, 's1', ref), false)
+  initiator = agent
+  assert.equal(disarmSessionGoal(ctx, 's1', { ...ref, revision: 2 }), false)
+  assert.equal(disarmSessionGoal(ctx, 'other', ref), false)
+  source.round = 1
+  assert.equal(disarmSessionGoal(ctx, 's1', ref), false)
+  source.round = 2
+  assert.equal(disarmSessionGoal(ctx, 's1', ref), true)
+  assert.deepEqual(goal, { id: 'g1', revision: 3, phase: 'active', activation: 'disarmed', roundsStarted: 2 })
 })
 
 test('resolveSessionGoal tracks edit operations and resolveSessionPlanMode tracks plan state', () => {

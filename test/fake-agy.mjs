@@ -437,13 +437,14 @@ emit({ event: 'step_update', idx: 1, step_type: 'thinking', text: 'Thinking... c
 emit({ event: 'step_update', idx: 2, step_type: 'tool', tool_info: { name: 'read_file', parameters: { path: '/tmp/x' } } })
 emit({ event: 'step_update', idx: 2, step_type: 'tool', tool_info: { name: 'read_file', parameters: { path: '/tmp/x' }, output: 'file contents here' } })
 emit({ event: 'step_update', idx: 3, step_type: 'text', text: 'Hello' })
-emit({ event: 'step_update', idx: 3, step_type: 'text', text: 'Hello from fake agy' })
+const finalText = mode === 'goal-done' ? 'Verified.\nDSH_GOAL_DONE: tests exited 0' : 'Hello from fake agy'
+emit({ event: 'step_update', idx: 3, step_type: 'text', text: finalText })
 emit({
   event: 'result',
   result: {
     conversation_id: conv,
     status: 'DONE',
-    response: 'Hello from fake agy',
+    response: finalText,
     usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: 2, cache_read_tokens: 3 },
   },
 })

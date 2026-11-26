@@ -417,7 +417,7 @@ test('stale completed goal: a later human turn no longer re-emits update_goal', 
 })
 
 test('goal round with a live active goal emits update_goal with the live revision', async () => {
-  process.env.FAKE_AGY_MODE = 'ok'
+  process.env.FAKE_AGY_MODE = 'goal-done'
   const { adapter } = makeAdapter({}, { sessionGoal: () => ({ goalId: 'goal-live', revision: 5 }) })
   const messages: Message[] = [
     {
@@ -443,6 +443,63 @@ test('goal round with a live active goal emits update_goal with the live revisio
   assert.equal(args.goal_id, 'goal-live')
   assert.equal(args.revision, 5, 'live revision wins over the stale one in history')
   assert.equal(args.action, 'complete')
+})
+
+const liveGoal = { goalId: 'goal-live', revision: 5 }
+const goalMessages = [{ role: 'user', content: 'Continue goal round', source: { kind: 'goal', ...liveGoal, round: 2 } }] as unknown as Message[]
+
+test('Goal uses the host run_code gateway in Code Mode', async () => {
+  process.env.FAKE_AGY_MODE = 'goal-done'
+  const { adapter } = makeAdapter({}, { sessionGoal: () => liveGoal })
+  const options = { sessionId: 'sess-live-goal' as never, tools: [{ name: 'run_code' }] as never }
+  const first = await collect(adapter.stream(opts(goalMessages, options)))
+  const mirror = first.find(c => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(mirror?.type === 'block-end' && mirror.block.type === 'tool-call')
+  assert.ok(JSON.parse(mirror.block.arguments).code.includes('agy_tool'))
+  const result = { role: 'tool', toolCallId: mirror.block.id, content: 'mirrored' } as unknown as Message
+  const chunks = await collect(adapter.stream(opts([...goalMessages, result], options)))
+  const call = chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call' && c.block.id.startsWith('agytc-bridge-goal-'))
+  assert.ok(call?.type === 'block-end' && call.block.type === 'tool-call')
+  assert.equal(call.block.name, 'run_code')
+  assert.ok(JSON.parse(call.block.arguments).code.includes('tools.update_goal({"goal_id":"goal-live","revision":5,"action":"complete"})'))
+})
+
+test('A successful Goal tool result ends the turn without spawning another agy process', async () => {
+  const { adapter, runs } = makeAdapter({}, { sessionGoal: () => null, disarmGoal: () => assert.fail('already complete') })
+  const result = { role: 'tool', toolCallId: 'agytc-bridge-goal-accepted', content: 'goal complete' } as unknown as Message
+  const chunks = await collect(adapter.stream(opts([...goalMessages, result], { sessionId: 'sess-live-goal' as never })))
+  assert.deepEqual(chunks, [{ type: 'finish', reason: { kind: 'stop' } }])
+  assert.equal(runs.size, 0)
+})
+
+test('Goal with no completion route disarms without marking complete', async () => {
+  const stopped: unknown[] = []
+  const { adapter } = makeAdapter({}, { sessionGoal: () => liveGoal, disarmGoal: (_id, ref) => { stopped.push(ref); return true } })
+  const chunks = await collect(adapter.stream(opts(goalMessages, { sessionId: 'sess-live-goal' as never, tools: [] })))
+  assert.deepEqual(stopped, [liveGoal])
+  const finish = chunks.at(-1)
+  assert.ok(finish?.type === 'finish' && finish.reason.kind === 'error')
+  assert.equal(finish.reason.failure.code, 'AGY_GOAL_TOOL_UNAVAILABLE')
+})
+
+test('Goal keeps working after an ordinary progress-only stop', async () => {
+  process.env.FAKE_AGY_MODE = 'ok'
+  const { adapter } = makeAdapter({}, { sessionGoal: () => liveGoal, disarmGoal: () => assert.fail('must remain armed') })
+  const chunks = await collect(adapter.stream(opts(goalMessages, { sessionId: 'sess-live-goal' as never, tools: [{ name: 'update_goal' }] as never })))
+  const finish = chunks.at(-1)
+  assert.ok(finish?.type === 'finish' && finish.reason.kind === 'stop')
+  assert.ok(!chunks.some(c => c.type === 'block-end' && c.block.type === 'tool-call'))
+})
+
+test('Goal rejected by the host stops automatic continuation', async () => {
+  let stopped = false
+  const { adapter } = makeAdapter({}, { sessionGoal: () => liveGoal, disarmGoal: () => { stopped = true; return true } })
+  const result = { role: 'tool', toolCallId: 'agytc-bridge-goal-rejected', content: 'Goal tool unavailable' } as unknown as Message
+  const chunks = await collect(adapter.stream(opts([...goalMessages, result], { sessionId: 'sess-live-goal' as never })))
+  assert.ok(stopped)
+  const finish = chunks.at(-1)
+  assert.ok(finish?.type === 'finish' && finish.reason.kind === 'error')
+  assert.equal(finish.reason.failure.code, 'AGY_GOAL_COMPLETION_REJECTED')
 })
 
 test('chat diagnostics identify disabled settings, deduplicate reordered tools, and clear after recovery', async () => {

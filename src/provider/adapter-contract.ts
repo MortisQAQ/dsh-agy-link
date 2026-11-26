@@ -64,6 +64,8 @@ export interface AgyAdapterDeps {
    * live goal service is unavailable and history detection may be used instead.
    */
   sessionGoal?: (sessionId: string) => { goalId: string; revision: number } | null | undefined
+  /** Stop automatic continuation for this exact live goal without changing its phase. */
+  disarmGoal?: (sessionId: string, goal: { goalId: string; revision: number }) => boolean
   /**
    * Resolve the live DSH plan-mode flag for this session (`true` = active/pending,
    * `false` = inactive, `undefined` = plan-mode service unavailable so prompt/message
